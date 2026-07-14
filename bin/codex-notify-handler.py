@@ -1,10 +1,12 @@
-#!/usr/bin/env python3
 """这个 Codex 事件处理器从 notify JSON 提取标题与最后回复，并生成顶部提醒卡片。"""
 
 import json
 import os
+import shutil
+import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -16,6 +18,8 @@ NOTIFY_COMMAND = SCRIPT_DIRECTORY / "agent-notify"
 SESSION_INDEX_PATH = Path.home() / ".codex" / "session_index.jsonl"
 # 这个运行状态目录保存各客户端的最近提醒时间戳。
 STATE_DIRECTORY = Path.home() / ".local" / "state" / "agent-alert"
+# 这个状态库由 Codex App 维护，其 threads 表用 thread_source 区分主对话与子 agent 线程。
+STATE_DB_PATH = Path.home() / ".codex" / "sqlite" / "state_5.sqlite"
 
 
 def truncate_text(raw_text: str | None, limit: int) -> str:
@@ -71,6 +75,48 @@ def update_generated_title(event: dict[str, object]) -> None:
             check=False,
         )
 
+# 这个 event 参数提供 Codex notify JSON，用于定位当前结束事件对应的线程记录。
+def lookup_thread_source(event: dict[str, object]) -> str | None:
+    """这个函数按 thread-id 查询线程类型，返回 'user'、'subagent'、空串或 None。
+    读取时把状态库与其 WAL 一起拷贝到临时目录再打开，从而读到 App 尚未 checkpoint
+    的最新线程记录；任何异常都返回 None，交由调用方按“非子 agent”安全放行。"""
+    # 这个线程标识连接 notify 事件与状态库中的线程记录。
+    thread_id = str(event.get("thread-id", ""))
+    if not thread_id or not STATE_DB_PATH.exists():
+        return None
+    # 这个临时目录持有可写副本，避免以任何方式触碰用户的实时数据库。
+    temp_directory = tempfile.mkdtemp(prefix="agent-alert-db-")
+    try:
+        database_copy = os.path.join(temp_directory, "state.sqlite")
+        shutil.copy2(STATE_DB_PATH, database_copy)
+        # 这个 WAL 副本确保读到 App 尚未落盘的最新子 agent 线程记录。
+        wal_source = str(STATE_DB_PATH) + "-wal"
+        if os.path.exists(wal_source):
+            shutil.copy2(wal_source, database_copy + "-wal")
+        # 这个连接使用可写副本以触发 WAL 恢复，并用 query_only 防止误写。
+        connection = sqlite3.connect(database_copy, timeout=2.0)
+        try:
+            connection.execute("PRAGMA query_only=1")
+            # 这个查询结果保存目标线程的来源字段，用于过滤子 agent 结束事件。
+            source_row = connection.execute(
+                "SELECT thread_source FROM threads WHERE id=?", (thread_id,)
+            ).fetchone()
+        finally:
+            connection.close()
+        return source_row[0] if source_row else None
+    except (sqlite3.Error, OSError):
+        return None
+    finally:
+        shutil.rmtree(temp_directory, ignore_errors=True)
+
+
+def is_subagent_turn(event: dict[str, object]) -> bool:
+    """这个函数判断结束事件是否来自子 agent 线程。
+    一次主对话可能派发多个子 agent，若每个子 agent 结束都弹卡会造成误报，
+    因此只有主对话线程（thread_source 非 subagent）才应生成提醒。
+    查询失败时返回 False，宁可偶尔多弹一张也不漏掉真正的对话完成。"""
+    return lookup_thread_source(event) == "subagent"
+
 
 def should_suppress_duplicate(client_name: str) -> bool:
     """这个函数对同一客户端五秒内的重复结束事件执行去抖，避免卡片和声音连发。"""
@@ -99,6 +145,12 @@ def main() -> None:
     first_input = ((notify_event.get("input-messages") or [""])[0] or "")
     if is_title_generation_turn(first_input):
         update_generated_title(notify_event)
+        return
+
+    # 这个拦截丢弃子 agent 线程的结束事件：一次对话可能派发多个子 agent，
+    # 只有主对话完成才提醒，避免子 agent 逐个结束造成的误报。放在去抖之前，
+    # 以免子 agent 事件占用去抖时间戳、把紧随其后的主对话完成事件误伤掉。
+    if is_subagent_turn(notify_event):
         return
 
     # 这个客户端名参与去抖，但所有用户可见卡片统一显示为 Codex。
