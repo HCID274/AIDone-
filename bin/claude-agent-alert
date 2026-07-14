@@ -1,0 +1,11 @@
+#!/bin/zsh
+# 这个 Claude Code hook 入口固定使用仓库 uv 虚拟环境，而不依赖 shebang 的系统 Python。
+set -euo pipefail
+
+# 这个真实脚本目录会解析符号链接，因此完整逻辑始终从仓库执行。
+script_directory="${0:A:h}"
+# 这个仓库根目录包含 uv 创建的项目专属虚拟环境。
+repository_root="${script_directory:h}"
+# 这个解释器由统一守卫验证版本与 uv 来源，避免 Claude hook 误用系统 Python。
+python3_binary="$("$repository_root/scripts/require-managed-python.sh")"
+exec "$python3_binary" "$script_directory/claude-agent-alert.py" "$@"

@@ -21,9 +21,8 @@ loader_file="$loader_directory/hammerspoon-loader.lua"
 # 这个 Hammerspoon 初始化文件可能同时包含用户其他自动化配置。
 hammerspoon_init_file="$hammerspoon_directory/init.lua"
 
-# 这个 Python 解释器生成 Lua 安全字符串并更新受控块，兼容系统 Python 与 Homebrew Python。
-python3_binary="${PYTHON3_BIN:-$(command -v python3 2>/dev/null || true)}"
-[[ -n "$python3_binary" ]] || { print -r -- "安装失败：系统没有找到可用的 python3。"; exit 1; }
+# 这个 Python 解释器由统一守卫验证版本与 uv 来源，然后生成 Lua 安全字符串并更新受控块。
+python3_binary="$("$repository_root/scripts/require-managed-python.sh")"
 
 # 这个标记块允许安装脚本在保留用户其他 Hammerspoon 自动化的前提下幂等更新加载入口。
 loader_start_marker='-- >>> agent-alert-notify loader >>>'
@@ -67,9 +66,8 @@ typeset -A command_sources
 command_sources=(
   agent-notify agent-notify
   agent-alert-sound agent-alert-sound
-  claude-agent-alert claude-agent-alert.py
+  claude-agent-alert claude-agent-alert
   codex-notify-probe codex-notify-probe
-  codex-notify-handler.py codex-notify-handler.py
 )
 
 # 这个预检在任何外部写入前确认每个符号链接目标都是可执行源码。
@@ -137,7 +135,14 @@ for command_name source_file_name in ${(kv)command_sources}; do
   ln -s "$source_file" "$command_link"
 done
 
+# 这个历史链接不再是公开入口；探针会直接以 uv Python 调用仓库处理器，因此安全移除本安装器旧版本创建的链接。
+legacy_handler_link="$command_directory/codex-notify-handler.py"
+legacy_handler_source="$repository_root/bin/codex-notify-handler.py"
+if [[ -L "$legacy_handler_link" && "${legacy_handler_link:A}" == "${legacy_handler_source:A}" ]]; then
+  rm "$legacy_handler_link"
+fi
+
 print -r -- "安装脚本已经把业务源码集中保留在：$repository_root"
-print -r -- "安装脚本已经建立五个外部符号链接和一个 Hammerspoon 加载指针。"
+print -r -- "安装脚本已经建立四个外部符号链接和一个 Hammerspoon 加载指针。"
 print -r -- "安装脚本没有修改 ~/.claude/settings.json 或 ~/.codex/config.toml。"
 print -r -- "请按照 prompts/NEW_MAC_SETUP.md 合并 Claude Code 与 Codex 配置。"

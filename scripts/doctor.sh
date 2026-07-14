@@ -8,6 +8,8 @@ script_directory="${0:A:h}"
 repository_root="${script_directory:h}"
 # 这个累计状态在任一检查失败时变为非零。
 exit_status=0
+# 这个环境守卫统一验证 Python 3.10 版本与 uv 托管来源。
+managed_python_guard="$repository_root/scripts/require-managed-python.sh"
 
 # 这个函数打印通过或失败结果，并让诊断输出适合人工和 AI 读取。
 check_result() {
@@ -23,14 +25,19 @@ check_result() {
   fi
 }
 
+if [[ -x "$managed_python_guard" ]] && "$managed_python_guard" >/dev/null 2>&1; then
+  check_result 1 "uv 虚拟环境使用 Python 3.10。"
+else
+  check_result 0 "uv 虚拟环境缺失或没有使用 Python 3.10。"
+fi
+
 # 这个关联数组保持外部命令名与仓库目标文件之间的一一对应关系。
 typeset -A command_sources
 command_sources=(
   agent-notify agent-notify
   agent-alert-sound agent-alert-sound
-  claude-agent-alert claude-agent-alert.py
+  claude-agent-alert claude-agent-alert
   codex-notify-probe codex-notify-probe
-  codex-notify-handler.py codex-notify-handler.py
 )
 for command_name source_file_name in ${(kv)command_sources}; do
   # 这个链接路径是外部 AI 配置实际调用的命令位置。

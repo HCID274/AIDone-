@@ -17,12 +17,44 @@ trap cleanup_temporary_home EXIT
 
 # 这个无配置场景验证安装器可以从空白新设备创建最小入口。
 HOME="$temporary_home" "$repository_root/scripts/install.sh" >/dev/null
-# 这个符号链接路径和期望源码路径验证业务代码没有被复制到临时主目录。
-agent_notify_link="$temporary_home/.local/bin/agent-notify"
-expected_agent_notify_source="$repository_root/bin/agent-notify"
-[[ -L "$agent_notify_link" ]]
-[[ "${agent_notify_link:A}" == "${expected_agent_notify_source:A}" ]]
+# 这个关联数组声明新设备必须且只能具备的四个公开入口及其仓库源码名称。
+typeset -A expected_command_sources
+expected_command_sources=(
+  agent-notify agent-notify
+  agent-alert-sound agent-alert-sound
+  claude-agent-alert claude-agent-alert
+  codex-notify-probe codex-notify-probe
+)
+for command_name source_file_name in ${(kv)expected_command_sources}; do
+  # 这个符号链接路径是外部 AI 配置在临时主目录中调用的公开入口。
+  command_link="$temporary_home/.local/bin/$command_name"
+  # 这个期望源码路径确保入口只引用本仓库的业务实现，而不复制脚本。
+  expected_command_source="$repository_root/bin/$source_file_name"
+  [[ -L "$command_link" ]]
+  [[ "${command_link:A}" == "${expected_command_source:A}" ]]
+done
+# 这个公开入口计数防止安装器意外恢复已废弃的第五个处理器链接。
+public_entry_count="$(find "$temporary_home/.local/bin" -maxdepth 1 -type l | wc -l | tr -d ' ')"
+[[ "$public_entry_count" == "4" ]]
+[[ ! -e "$temporary_home/.local/bin/codex-notify-handler.py" && ! -L "$temporary_home/.local/bin/codex-notify-handler.py" ]]
 /usr/bin/grep -Fq -- 'dofile(os.getenv("HOME")' "$temporary_home/.hammerspoon/init.lua"
+
+# 这个历史链接模拟旧版安装结果，并验证安装器只会移除指向本仓库旧处理器的链接。
+legacy_handler_link="$temporary_home/.local/bin/codex-notify-handler.py"
+# 这个旧处理器源码路径用于限定安装器可以安全清理的历史链接目标。
+legacy_handler_source="$repository_root/bin/codex-notify-handler.py"
+ln -s "$legacy_handler_source" "$legacy_handler_link"
+HOME="$temporary_home" "$repository_root/scripts/install.sh" >/dev/null
+[[ ! -e "$legacy_handler_link" && ! -L "$legacy_handler_link" ]]
+
+# 这个非仓库目标文件模拟用户自行保留的同名入口，安装器不得删除它。
+foreign_handler_source="$temporary_home/user-managed-handler.py"
+print -r -- '#!/bin/zsh' > "$foreign_handler_source"
+ln -s "$foreign_handler_source" "$legacy_handler_link"
+HOME="$temporary_home" "$repository_root/scripts/install.sh" >/dev/null
+[[ -L "$legacy_handler_link" ]]
+[[ "${legacy_handler_link:A}" == "${foreign_handler_source:A}" ]]
+rm "$legacy_handler_link"
 
 # 这个用户配置场景验证安装器追加受控块前会完整备份且保留无关自动化文本。
 user_init_file="$temporary_home/.hammerspoon/init.lua"

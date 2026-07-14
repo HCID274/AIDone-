@@ -24,9 +24,12 @@ done
 error_log_file="$HOME/.local/state/agent-alert/error.log"
 mkdir -p "${error_log_file:h}"
 
-# 这个 Python 解释器用于执行可靠的 JSON 字符串编码，兼容系统 Python 与 Homebrew Python。
-python3_binary="${PYTHON3_BIN:-$(command -v python3 2>/dev/null || true)}"
-[[ -n "$python3_binary" ]] || exit 0
+# 这个真实脚本目录会解析符号链接，因此项目解释器始终来自仓库。
+script_directory="${0:A:h}"
+# 这个仓库根目录包含 uv 创建的项目专属虚拟环境。
+repository_root="${script_directory:h}"
+# 这个解释器由统一守卫验证版本与 uv 来源，避免提醒脚本误用系统 Python。
+python3_binary="$("$repository_root/scripts/require-managed-python.sh")" || exit 1
 
 if [[ "$notification_mode" == "update" ]]; then
   # 这个 Lua 参数串通过 JSON 编码，防止标题中的引号和换行破坏调用语法。

@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """这个 Claude Code hook 从标准输入解析会话事件，并把标题和最后回复交给统一提醒入口。"""
 
 import json
