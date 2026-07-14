@@ -75,17 +75,38 @@ def update_generated_title(event: dict[str, object]) -> None:
             check=False,
         )
 
+# 这个 event 参数提供 Codex notify JSON，用于兼容不同 Codex 通知链的线程字段名称。
+def extract_thread_id(event: dict[str, object]) -> str | None:
+    """这个函数从兼容的 Codex 线程字段中提取非空线程标识。
+
+    Codex CLI 的原始通知使用 thread-id，而 Codex Desktop 的 Computer Use 通知链会使用
+    thread_id；两个来源都必须映射到同一个状态库线程记录。"""
+    # 这两个字段名覆盖 Codex CLI 与 Codex Desktop 传递同一线程标识的两种 JSON 格式。
+    thread_id_fields = ("thread-id", "thread_id")
+    for thread_id_field in thread_id_fields:
+        # 这个原始值来自当前字段名，可能缺失、为空或不是字符串。
+        raw_thread_id = event.get(thread_id_field)
+        # 这个标准化值只接受可用于 SQLite 精确查询的非空字符串标识。
+        normalized_thread_id = raw_thread_id.strip() if isinstance(raw_thread_id, str) else ""
+        if normalized_thread_id:
+            return normalized_thread_id
+    return None
+
+
 # 这个 event 参数提供 Codex notify JSON，用于定位当前结束事件对应的线程记录。
 def lookup_thread_source(event: dict[str, object]) -> str | None:
-    """这个函数按 thread-id 查询线程类型，返回 'user'、'subagent'、空串或 None。
+    """这个函数按兼容的线程标识查询线程类型，返回 'user'、'subagent'、空串或 None。
     读取时把状态库与其 WAL 一起拷贝到临时目录再打开，从而读到 App 尚未 checkpoint
     的最新线程记录；任何异常都返回 None，交由调用方按“非子 agent”安全放行。"""
     # 这个线程标识连接 notify 事件与状态库中的线程记录。
-    thread_id = str(event.get("thread-id", ""))
+    thread_id = extract_thread_id(event)
     if not thread_id or not STATE_DB_PATH.exists():
         return None
     # 这个临时目录持有可写副本，避免以任何方式触碰用户的实时数据库。
-    temp_directory = tempfile.mkdtemp(prefix="agent-alert-db-")
+    try:
+        temp_directory = tempfile.mkdtemp(prefix="agent-alert-db-")
+    except OSError:
+        return None
     try:
         database_copy = os.path.join(temp_directory, "state.sqlite")
         shutil.copy2(STATE_DB_PATH, database_copy)

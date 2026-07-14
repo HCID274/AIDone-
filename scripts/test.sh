@@ -37,6 +37,123 @@ for python_module in "$repository_root/bin/claude-agent-alert.py" "$repository_r
   "$python3_binary" -c 'import importlib.util,sys; sys.dont_write_bytecode=True; specification=importlib.util.spec_from_file_location("agent_alert_test", sys.argv[1]); module=importlib.util.module_from_spec(specification); specification.loader.exec_module(module)' "$python_module"
 done
 
+# 这个状态库链路测试验证两种线程字段都会查询来源，并且子 Agent 被抑制、主任务继续放行。
+"$python3_binary" - "$repository_root/bin/codex-notify-handler.py" <<'PYTHON'
+import importlib.util
+import sqlite3
+import sys
+import tempfile
+from pathlib import Path
+
+# 这个处理器路径指向需要在隔离测试中导入的 Codex 通知模块。
+handler_path = Path(sys.argv[1])
+# 这个模块规格允许测试从源码路径加载处理器，而不修改用户的真实通知状态。
+handler_specification = importlib.util.spec_from_file_location("codex_notify_handler", handler_path)
+# 这个处理器模块承载需要验证的线程字段解析与子 Agent 判断函数。
+handler_module = importlib.util.module_from_spec(handler_specification)
+# 这个标志避免隔离导入时在仓库写入 Python 字节码文件。
+sys.dont_write_bytecode = True
+handler_specification.loader.exec_module(handler_module)
+
+# 这个临时目录隔离模拟的 Codex 状态库，并在测试结束后自动删除。
+with tempfile.TemporaryDirectory(prefix="agent-alert-test-") as temporary_directory:
+    # 这个数据库路径替代真实状态库，避免测试读取或改动用户的 Codex 数据。
+    database_path = Path(temporary_directory) / "state.sqlite"
+    # 这个 SQLite 连接创建过滤逻辑实际查询的最小 threads 表。
+    database_connection = sqlite3.connect(database_path)
+    try:
+        database_connection.execute("CREATE TABLE threads (id TEXT PRIMARY KEY, thread_source TEXT)")
+        database_connection.executemany(
+            "INSERT INTO threads (id, thread_source) VALUES (?, ?)",
+            [("child-thread", "subagent"), ("main-thread", "user")],
+        )
+        database_connection.commit()
+    finally:
+        database_connection.close()
+    # 这个替换路径让处理器的真实查询流程使用隔离状态库。
+    handler_module.STATE_DB_PATH = database_path
+    # 这个连字符字段覆盖 Codex CLI 的子 Agent 通知格式。
+    assert handler_module.is_subagent_turn({"thread-id": "child-thread"})
+    # 这个下划线字段覆盖 Codex Desktop 的子 Agent 通知格式。
+    assert handler_module.is_subagent_turn({"thread_id": "child-thread"})
+    # 这个连字符主任务字段验证 Codex CLI 的 user 线程不会被子 Agent 过滤器误伤。
+    assert not handler_module.is_subagent_turn({"thread-id": "main-thread"})
+    # 这个下划线主任务字段验证 Codex Desktop 的 user 线程不会被子 Agent 过滤器误伤。
+    assert not handler_module.is_subagent_turn({"thread_id": "main-thread"})
+    # 这个空事件验证缺失线程标识时维持既有的安全放行行为。
+    assert not handler_module.is_subagent_turn({})
+    # 这个原始目录创建函数在模拟失败后必须恢复，避免影响后续主任务提醒测试。
+    original_mkdtemp = handler_module.tempfile.mkdtemp
+    try:
+        # 这个失败函数模拟系统无法创建临时状态库目录的异常边界。
+        # 这个 _arguments 参数接收 tempfile.mkdtemp 的任意位置参数，但测试不需要读取它们。
+        # 这个 _keyword_arguments 参数接收 tempfile.mkdtemp 的任意关键字参数，但测试不需要读取它们。
+        def raise_temporary_directory_error(*_arguments: object, **_keyword_arguments: object) -> str:
+            raise OSError("temporary directory unavailable")
+
+        handler_module.tempfile.mkdtemp = raise_temporary_directory_error
+        # 这个失败分支断言确保状态库副本不可用时不会把主任务错误识别为子 Agent。
+        assert not handler_module.is_subagent_turn({"thread_id": "main-thread"})
+    finally:
+        handler_module.tempfile.mkdtemp = original_mkdtemp
+    # 这个原始通知函数在模拟后必须恢复，避免隔离测试泄漏进程级副作用。
+    original_subprocess_run = handler_module.subprocess.run
+    # 这个原始去抖函数在模拟后必须恢复，以避免文件时间戳干扰确定性断言。
+    original_duplicate_check = handler_module.should_suppress_duplicate
+    # 这个原始命令行参数列表在模拟 main 入口后必须恢复。
+    original_argv = sys.argv
+    # 这个命令记录列表收集主任务实际请求的提醒调用参数。
+    notification_calls = []
+    try:
+        # 这个记录函数替代外部提醒命令，并只保存调用参数供断言使用。
+        # 这个 arguments 参数保存 subprocess.run 收到的命令参数列表。
+        # 这个 _keyword_arguments 参数接收 subprocess.run 的执行选项，但测试不需要读取它们。
+        def record_notification_call(arguments: object, **_keyword_arguments: object) -> None:
+            notification_calls.append(arguments)
+
+        handler_module.subprocess.run = record_notification_call
+        # 这个 client_name 参数表示当前通知客户端；测试固定关闭去抖以确保调用次数可预测。
+        def never_suppress_duplicate(client_name: str) -> bool:
+            return False
+
+        handler_module.should_suppress_duplicate = never_suppress_duplicate
+        # 这组参数模拟 Codex Desktop 向处理器传入主任务完成事件。
+        sys.argv = ["codex-notify-handler.py", "turn-ended", '{"thread_id":"main-thread","client":"test","input-messages":["主任务"],"last-assistant-message":"完成"}']
+        handler_module.main()
+        # 这个断言验证主任务通过过滤后实际调用统一提醒入口。
+        assert len(notification_calls) == 1
+        # 这组参数模拟 Codex CLI 向处理器传入主任务完成事件。
+        sys.argv = ["codex-notify-handler.py", "turn-ended", '{"thread-id":"main-thread","client":"test","input-messages":["主任务"],"last-assistant-message":"完成"}']
+        handler_module.main()
+        # 这个断言验证 Codex CLI 的主任务字段同样会实际调用统一提醒入口。
+        assert len(notification_calls) == 2
+        # 这组参数模拟 Codex Desktop 向处理器传入子 Agent 完成事件。
+        sys.argv = ["codex-notify-handler.py", "turn-ended", '{"thread_id":"child-thread","client":"test","input-messages":["子任务"],"last-assistant-message":"完成"}']
+        handler_module.main()
+        # 这个断言验证子 Agent 被过滤后不会额外调用统一提醒入口。
+        assert len(notification_calls) == 2
+        # 这组参数模拟 Codex CLI 向处理器传入子 Agent 完成事件。
+        sys.argv = ["codex-notify-handler.py", "turn-ended", '{"thread-id":"child-thread","client":"test","input-messages":["子任务"],"last-assistant-message":"完成"}']
+        handler_module.main()
+        # 这个断言验证 Codex CLI 的子 Agent 字段同样不会额外调用统一提醒入口。
+        assert len(notification_calls) == 2
+        # 这个原始目录创建函数在入口级降级测试后必须恢复。
+        original_main_mkdtemp = handler_module.tempfile.mkdtemp
+        try:
+            handler_module.tempfile.mkdtemp = raise_temporary_directory_error
+            # 这组参数模拟状态库副本目录不可用时的 Codex Desktop 主任务完成事件。
+            sys.argv = ["codex-notify-handler.py", "turn-ended", '{"thread_id":"main-thread","client":"test","input-messages":["主任务"],"last-assistant-message":"完成"}']
+            handler_module.main()
+            # 这个断言验证状态库副本不可用时主任务仍会调用统一提醒入口。
+            assert len(notification_calls) == 3
+        finally:
+            handler_module.tempfile.mkdtemp = original_main_mkdtemp
+    finally:
+        handler_module.subprocess.run = original_subprocess_run
+        handler_module.should_suppress_duplicate = original_duplicate_check
+        sys.argv = original_argv
+PYTHON
+
 # 这个安装隔离测试验证外部薄入口、已有配置保留、损坏标记拒绝与备份行为。
 "$repository_root/scripts/test-install.sh"
 
