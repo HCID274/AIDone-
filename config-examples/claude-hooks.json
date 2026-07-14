@@ -1,0 +1,22 @@
+{
+  "Stop": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "${HOME}/.local/bin/claude-agent-alert"
+        }
+      ]
+    }
+  ],
+  "Notification": [
+    {
+      "hooks": [
+        {
+          "type": "command",
+          "command": "${HOME}/.local/bin/claude-agent-alert"
+        }
+      ]
+    }
+  ]
+}

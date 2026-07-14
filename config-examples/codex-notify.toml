@@ -1,0 +1,3 @@
+# 这个示例只说明本系统的最终入口。安装时必须保留用户已有的 notify 链。
+# TOML 数组不会展开 ${HOME} 或 ~；请把 <MACOS_HOME> 换为实际绝对主目录。
+notify = ["/bin/zsh", "<MACOS_HOME>/.local/bin/codex-notify-probe", "turn-ended"]

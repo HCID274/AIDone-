@@ -1,0 +1,51 @@
+#!/bin/zsh
+# 这个统一入口把来源、标题和回复正文安全传递给 Hammerspoon 的卡片队列。
+
+# 这个调用模式区分新建提醒与异步刷新 Codex 标题两种行为。
+notification_mode="notify"
+if [[ "$1" == "--update-title" ]]; then
+  notification_mode="update"
+  shift
+fi
+
+# 这三个参数分别描述提醒来源、显示标题和显示正文。
+source_name="${1:-Agent}"
+conversation_title="${2:-已完成}"
+message_body="${3:-}"
+
+# 这个 Hammerspoon CLI 路径需要兼容用户本机的 Homebrew 安装位置。
+hammerspoon_cli="$(command -v hs 2>/dev/null || true)"
+for candidate_cli in "$HOME/.homebrew/bin/hs" /opt/homebrew/bin/hs /usr/local/bin/hs; do
+  [[ -z "$hammerspoon_cli" && -x "$candidate_cli" ]] && hammerspoon_cli="$candidate_cli"
+done
+[[ -n "$hammerspoon_cli" ]] || exit 0
+
+# 这个错误日志保留 hs CLI 失败证据，避免 hook 静默失败后无法排查。
+error_log_file="$HOME/.local/state/agent-alert/error.log"
+mkdir -p "${error_log_file:h}"
+
+# 这个 Python 解释器用于执行可靠的 JSON 字符串编码，兼容系统 Python 与 Homebrew Python。
+python3_binary="${PYTHON3_BIN:-$(command -v python3 2>/dev/null || true)}"
+[[ -n "$python3_binary" ]] || exit 0
+
+if [[ "$notification_mode" == "update" ]]; then
+  # 这个 Lua 参数串通过 JSON 编码，防止标题中的引号和换行破坏调用语法。
+  lua_arguments="$("$python3_binary" -c 'import json,sys; print(",".join(json.dumps(value, ensure_ascii=False) for value in sys.argv[1:]))' "$source_name" "$conversation_title")"
+  "$hammerspoon_cli" -c "agentUpdateTitle(${lua_arguments})" >/dev/null 2>>"$error_log_file" || true
+  exit 0
+fi
+
+# 这个 Lua 参数串使用 ensure_ascii=False，以避免中文转义导致 Lua 卡片解析失败。
+lua_arguments="$("$python3_binary" -c 'import json,sys; print(",".join(json.dumps(value, ensure_ascii=False) for value in sys.argv[1:]))' "$source_name" "$conversation_title" "$message_body")"
+"$hammerspoon_cli" -c "agentNotify(${lua_arguments})" >/dev/null 2>>"$error_log_file" || true
+
+# 这个持久化开关默认开启，且标题刷新模式不会执行到这一段。
+sound_state_file="$HOME/.local/state/agent-alert/sound"
+sound_state="on"
+[[ -f "$sound_state_file" ]] && sound_state="$(<"$sound_state_file")"
+if [[ "$sound_state" == "on" ]]; then
+  # 这个音频文件优先使用用户选择的副本，否则回退到 macOS 默认音效。
+  sound_file="$HOME/.local/state/agent-alert/sound.aiff"
+  [[ -f "$sound_file" ]] || sound_file="/System/Library/Sounds/Glass.aiff"
+  /usr/bin/afplay "$sound_file" >/dev/null 2>&1 &
+fi

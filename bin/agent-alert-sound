@@ -1,0 +1,63 @@
+#!/bin/zsh
+# 这个命令管理提醒卡片的本机提示声开关与自定义系统音效。
+
+# 这个状态文件保存 on 或 off；文件不存在时系统默认开启提示声。
+sound_state_file="$HOME/.local/state/agent-alert/sound"
+# 这个音频文件保存用户选择的系统音效副本。
+custom_sound_file="$HOME/.local/state/agent-alert/sound.aiff"
+# 这个状态目录承载不应进入 Git 的机器运行数据。
+state_directory="${sound_state_file:h}"
+mkdir -p "$state_directory"
+
+# 这个函数返回当前开关状态，并且在首次使用时提供默认值。
+current_sound_state() {
+  [[ -f "$sound_state_file" ]] && print -r -- "$(<"$sound_state_file")" || print -r -- "on"
+}
+
+# 这个参数决定用户请求的声音操作；缺省操作是查看状态。
+sound_command="${1:-status}"
+case "$sound_command" in
+  on)
+    print -r -- on > "$sound_state_file"
+    print -r -- "提示声已经开启。"
+    ;;
+  off)
+    print -r -- off > "$sound_state_file"
+    print -r -- "提示声已经关闭。"
+    ;;
+  toggle)
+    # 这个分支根据当前状态执行相反的持久化状态转换。
+    if [[ "$(current_sound_state)" == "on" ]]; then
+      print -r -- off > "$sound_state_file"
+      print -r -- "提示声已经关闭。"
+    else
+      print -r -- on > "$sound_state_file"
+      print -r -- "提示声已经开启。"
+    fi
+    ;;
+  test)
+    # 这个待试听文件优先使用用户选择的声音，否则使用 macOS 默认 Glass 音。
+    playback_file="$custom_sound_file"
+    [[ -f "$playback_file" ]] || playback_file="/System/Library/Sounds/Glass.aiff"
+    print -r -- "系统将试听：$playback_file"
+    /usr/bin/afplay "$playback_file"
+    ;;
+  sound)
+    # 这个声音名称由用户提供，例如 Ping、Glass 或 Submarine。
+    requested_sound_name="${2:?用法：agent-alert-sound sound <声音名称>}"
+    # 这个系统声音路径必须存在，才允许替换用户自定义音效。
+    requested_sound_path="/System/Library/Sounds/${requested_sound_name}.aiff"
+    if [[ -f "$requested_sound_path" ]]; then
+      cp "$requested_sound_path" "$custom_sound_file"
+      print -r -- "提示音已经更换为 ${requested_sound_name}，系统现在开始试听。"
+      /usr/bin/afplay "$custom_sound_file"
+    else
+      print -r -- "系统没有找到 ${requested_sound_path}。"
+      exit 1
+    fi
+    ;;
+  status|*)
+    print -r -- "提示声当前状态：$(current_sound_state)"
+    print -r -- "系统支持的操作包括 on、off、toggle、status、test 与 sound <名称>。"
+    ;;
+esac

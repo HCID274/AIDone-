@@ -1,0 +1,9 @@
+#!/bin/zsh
+# 这个 zsh 入口名称与调用方式必须稳定，因为 Codex notify 链会持久化它。
+
+# 这个真实脚本目录会解析符号链接，因此完整业务逻辑始终从仓库执行。
+script_directory="${0:A:h}"
+# 这个 Python 解释器路径优先遵循环境变量，兼容系统 Python 与 Homebrew Python。
+python3_binary="${PYTHON3_BIN:-$(command -v python3 2>/dev/null || true)}"
+[[ -n "$python3_binary" ]] || exit 1
+exec "$python3_binary" "$script_directory/codex-notify-handler.py" "$@"
