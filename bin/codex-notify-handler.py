@@ -2,11 +2,9 @@
 
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 from pathlib import Path
 
@@ -18,8 +16,12 @@ NOTIFY_COMMAND = SCRIPT_DIRECTORY / "agent-notify"
 SESSION_INDEX_PATH = Path.home() / ".codex" / "session_index.jsonl"
 # 这个运行状态目录保存各客户端的最近提醒时间戳。
 STATE_DIRECTORY = Path.home() / ".local" / "state" / "agent-alert"
-# 这个状态库由 Codex App 维护，其 threads 表用 thread_source 区分主对话与子 agent 线程。
-STATE_DB_PATH = Path.home() / ".codex" / "sqlite" / "state_5.sqlite"
+# 这个状态库由当前 Codex Desktop 写入，其 threads 表用 thread_source 区分主对话与子 agent 线程。
+STATE_DB_PATH = Path.home() / ".codex" / "state_5.sqlite"
+# 这个记忆作业库记录后台 memory_* 作业实际使用的 worker_id 线程。
+MEMORY_DB_PATH = Path.home() / ".codex" / "memories_1.sqlite"
+# 这个短窗口仅覆盖记忆作业结束后立即送达的内部通知，避免把同一线程后续真正的主回复永久屏蔽。
+MEMORY_NOTIFICATION_WINDOW_SECONDS = 30
 
 
 def truncate_text(raw_text: str | None, limit: int) -> str:
@@ -34,7 +36,7 @@ def lookup_thread_title(event: dict[str, object]) -> str | None:
     if event.get("client") == "codex_exec":
         return None
     # 这个线程标识连接 notify 事件与 session 索引记录。
-    thread_id = str(event.get("thread-id", ""))
+    thread_id = extract_thread_id(event)
     if not thread_id:
         return None
     # 这个候选标题会随着索引中的重命名历史不断更新。
@@ -93,42 +95,48 @@ def extract_thread_id(event: dict[str, object]) -> str | None:
     return None
 
 
+def open_read_only_database(database_path: Path) -> sqlite3.Connection | None:
+    """这个函数以 SQLite 的只读模式打开活动数据库，并保留数据库自身提供的一致性快照。
+
+    该函数不复制主库或 WAL 文件，因为两个文件分开复制会在 Codex 正在写入时形成不一致副本。
+    SQLite 的只读连接会在不修改源数据库的前提下协调 WAL 并读取同一时刻的可见数据。"""
+    # 这个数据库 URI 显式禁止写入，且使 SQLite 自己处理活动 WAL 的一致性读取。
+    database_uri = database_path.as_uri() + "?mode=ro"
+    # 这个连接只在成功建立后持有只读快照；失败分支会立即关闭半初始化连接。
+    connection: sqlite3.Connection | None = None
+    try:
+        connection = sqlite3.connect(database_uri, uri=True, timeout=2.0)
+        connection.execute("PRAGMA query_only=1")
+        return connection
+    except (sqlite3.Error, ValueError):
+        if connection is not None:
+            connection.close()
+        return None
+
+
 # 这个 event 参数提供 Codex notify JSON，用于定位当前结束事件对应的线程记录。
 def lookup_thread_source(event: dict[str, object]) -> str | None:
     """这个函数按兼容的线程标识查询线程类型，返回 'user'、'subagent'、空串或 None。
-    读取时把状态库与其 WAL 一起拷贝到临时目录再打开，从而读到 App 尚未 checkpoint
-    的最新线程记录；任何异常都返回 None，交由调用方按“非子 agent”安全放行。"""
+    读取时使用 SQLite 自身的只读 WAL 快照，避免拆分复制主库与 WAL 造成竞争；任何异常都
+    返回 None，交由调用方按“非子 agent”安全放行。"""
     # 这个线程标识连接 notify 事件与状态库中的线程记录。
     thread_id = extract_thread_id(event)
     if not thread_id or not STATE_DB_PATH.exists():
         return None
-    # 这个临时目录持有可写副本，避免以任何方式触碰用户的实时数据库。
-    try:
-        temp_directory = tempfile.mkdtemp(prefix="agent-alert-db-")
-    except OSError:
+    # 这个只读连接使用 SQLite 自己协调的 WAL 快照，不会修改用户的实时数据库。
+    connection = open_read_only_database(STATE_DB_PATH)
+    if connection is None:
         return None
     try:
-        database_copy = os.path.join(temp_directory, "state.sqlite")
-        shutil.copy2(STATE_DB_PATH, database_copy)
-        # 这个 WAL 副本确保读到 App 尚未落盘的最新子 agent 线程记录。
-        wal_source = str(STATE_DB_PATH) + "-wal"
-        if os.path.exists(wal_source):
-            shutil.copy2(wal_source, database_copy + "-wal")
-        # 这个连接使用可写副本以触发 WAL 恢复，并用 query_only 防止误写。
-        connection = sqlite3.connect(database_copy, timeout=2.0)
-        try:
-            connection.execute("PRAGMA query_only=1")
-            # 这个查询结果保存目标线程的来源字段，用于过滤子 agent 结束事件。
-            source_row = connection.execute(
-                "SELECT thread_source FROM threads WHERE id=?", (thread_id,)
-            ).fetchone()
-        finally:
-            connection.close()
+        # 这个查询结果保存目标线程的来源字段，用于过滤子 agent 结束事件。
+        source_row = connection.execute(
+            "SELECT thread_source FROM threads WHERE id=?", (thread_id,)
+        ).fetchone()
         return source_row[0] if source_row else None
-    except (sqlite3.Error, OSError):
+    except sqlite3.Error:
         return None
     finally:
-        shutil.rmtree(temp_directory, ignore_errors=True)
+        connection.close()
 
 
 def is_subagent_turn(event: dict[str, object]) -> bool:
@@ -137,6 +145,49 @@ def is_subagent_turn(event: dict[str, object]) -> bool:
     因此只有主对话线程（thread_source 非 subagent）才应生成提醒。
     查询失败时返回 False，宁可偶尔多弹一张也不漏掉真正的对话完成。"""
     return lookup_thread_source(event) == "subagent"
+
+
+# 这个 event 参数提供 Codex notify JSON；这个 current_timestamp 参数允许测试固定通知到达时刻。
+def is_recent_memory_worker_turn(
+    event: dict[str, object], current_timestamp: int | None = None
+) -> bool:
+    """这个函数判断结束事件是否紧邻后台记忆作业的执行时刻。
+
+    Codex 的本地记忆会临时借用普通 user 线程，因此 worker_id 不能作为永久黑名单。
+    只有作业仍在运行，或者刚在短窗口内结束时，通知才会被判定为内部记忆回合。"""
+    # 这个线程标识用于与记忆作业表中的 worker_id 精确匹配。
+    thread_id = extract_thread_id(event)
+    if not thread_id or not MEMORY_DB_PATH.exists():
+        return False
+    # 这个当前时间用于限定通知与记忆作业结束之间的关联窗口，并允许隔离测试传入固定时间。
+    effective_timestamp = current_timestamp if current_timestamp is not None else int(time.time())
+    # 这个最早结束时间排除历史作业，使被借用线程在随后正常回复时恢复提醒能力。
+    earliest_finished_timestamp = effective_timestamp - MEMORY_NOTIFICATION_WINDOW_SECONDS
+    # 这个只读连接使用 SQLite 自己协调的 WAL 快照，不会修改 Codex 的实时记忆数据库。
+    connection = open_read_only_database(MEMORY_DB_PATH)
+    if connection is None:
+        return False
+    try:
+        # 这个查询结果仅匹配正在执行或刚刚结束的 memory_* 作业的实际执行线程，而不匹配被整理的主任务 job_key。
+        worker_row = connection.execute(
+            """
+            SELECT 1
+            FROM jobs
+            WHERE worker_id = ?
+              AND kind GLOB 'memory_*'
+              AND (
+                status = 'running'
+                OR finished_at BETWEEN ? AND ?
+              )
+            LIMIT 1
+            """,
+            (thread_id, earliest_finished_timestamp, effective_timestamp),
+        ).fetchone()
+        return worker_row is not None
+    except sqlite3.Error:
+        return False
+    finally:
+        connection.close()
 
 
 def should_suppress_duplicate(client_name: str) -> bool:
@@ -168,10 +219,8 @@ def main() -> None:
         update_generated_title(notify_event)
         return
 
-    # 这个拦截丢弃子 agent 线程的结束事件：一次对话可能派发多个子 agent，
-    # 只有主对话完成才提醒，避免子 agent 逐个结束造成的误报。放在去抖之前，
-    # 以免子 agent 事件占用去抖时间戳、把紧随其后的主对话完成事件误伤掉。
-    if is_subagent_turn(notify_event):
+    # 这个拦截丢弃子 Agent 与刚结束的记忆 worker 事件，避免内部回合占用去抖时间戳并抢在主回复前弹窗。
+    if is_subagent_turn(notify_event) or is_recent_memory_worker_turn(notify_event):
         return
 
     # 这个客户端名参与去抖，但所有用户可见卡片统一显示为 Codex。

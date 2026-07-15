@@ -22,7 +22,7 @@ Hammerspoon 顶部卡片与系统提示声
 ## 提醒的触发规则
 
 - Claude Code 每次回复完成（Stop）或等待确认（Notification）弹一张卡。
-- Codex 每轮**主对话**完成弹一张卡；同一对话内派发的**子 agent 完成不会弹卡**，避免一次对话里多个子 agent 逐个结束造成刷屏。判定依据是 Codex 状态库 `~/.codex/sqlite/state_5.sqlite` 中 `threads.thread_source` 列（`subagent` 即子 agent 线程）；读取时连同 WAL 拷贝到临时文件再查，以覆盖刚派发、尚未落盘的子 agent。查询失败时按“主对话”放行，宁可偶尔多弹也不漏报真实完成。
+- Codex 每轮**主对话**完成弹一张卡；同一对话内派发的**子 agent**和后台**记忆整理 worker**完成都不会弹卡，避免内部回合抢在主回复前提醒。处理器会从当前 Codex Desktop 状态库 `~/.codex/state_5.sqlite` 读取 `threads.thread_source`，并且仅在 `~/.codex/memories_1.sqlite` 的 `memory_*` 作业仍在运行或刚结束 30 秒内时抑制对应 `worker_id` 的事件。这个短窗口不会把被复用的普通线程永久列入黑名单，因此该线程后续真实主回复仍会弹窗；读取时会使用 SQLite 的只读连接读取由 SQLite 自身协调的 WAL 一致性快照。查询失败时会按“主对话”放行，确保真正的对话完成不会被静默吞掉。
 - Codex 内部生成标题的后台回合同样不弹卡，只用于回填卡片顶部的真实标题。
 
 ## 在新 Mac 上使用
